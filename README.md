@@ -20,3 +20,5 @@ Run the SQL files in order in **pgAdmin 4** or **`psql`**:
 
 1. **VP of Finance — Net Sales & Remaining Merchant Balances (Jan–Jun 2026):**
    Calculates total successful sales, refunds/disputes, net sales, settled payouts, and remaining unpaid merchant balances—all converted to USD using the transaction month's FX rate.
+2. **Head of Billing — Platform Fee Audit by Industry & Country:**
+   Calculates payment, cross-border, and chargeback fees, applying each merchant's lifetime-volume pricing tier and the merchant's industry at the time of each transaction.
