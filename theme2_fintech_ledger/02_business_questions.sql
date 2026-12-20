@@ -110,154 +110,87 @@ FROM merchant_history
 GROUP BY industry, country
 ORDER BY total_platform_fees_usd DESC, industry, country;
 
--- AI SOLUTION --
+
 -- 3. CFO — Q2 Kenya Growth vs. Currency Fluctuations
-WITH eligible_events AS (
-    SELECT
-        l.merchant_id,
-        l.event_date_clean,
-        l.currency_clean,
-        l.amount_clean,
-        CASE
-            WHEN l.event_date_clean < DATE '2026-04-01' THEN 'Q1'
-            ELSE 'Q2'
-        END AS quarter_name
-    FROM stg_ledger_events AS l
-    WHERE l.country_clean = 'KE'
-      AND l.status_clean = 'SETTLED'
-      AND l.event_type IN ('PAYMENT', 'REFUND', 'CHARGEBACK')
-      AND l.event_date_clean >= DATE '2026-01-01'
-      AND l.event_date_clean <  DATE '2026-07-01'
+WITH valid_merchants AS
+(
+SELECT merchant_id,
+       event_date_clean,
+       currency_clean,
+	   amount_clean,
+	   CASE 
+	    WHEN event_date_clean < DATE '2026-04-01' THEN 'Q1' ELSE 'Q2' 
+	   END AS quarter
+FROM stg_ledger_events
+WHERE status_clean = 'SETTLED'
+AND country_clean = 'KE'
+AND event_type IN ('PAYMENT', 'REFUND', 'CHARGEBACK')
+AND event_date_clean >= '2026-01-01'
+AND event_date_clean < '2026-07-01'
 ),
-events_with_fx AS (
-    SELECT
-        e.*,
-        actual_fx.rate_to_usd AS actual_rate,
-        actual_fx.effective_month AS actual_rate_month,
-        jan_fx.rate_to_usd AS january_rate
-    FROM eligible_events AS e
-    LEFT JOIN LATERAL (
-        SELECT
-            f.rate_to_usd,
-            f.effective_month
-        FROM stg_fx_rates AS f
-        WHERE f.currency_code = e.currency_clean
-          AND f.effective_month <=
-              DATE_TRUNC('month', e.event_date_clean)::DATE
-        ORDER BY f.effective_month DESC
-        LIMIT 1
-    ) AS actual_fx ON TRUE
-    LEFT JOIN LATERAL (
-        SELECT f.rate_to_usd
-        FROM stg_fx_rates AS f
-        WHERE f.currency_code = e.currency_clean
-          AND f.effective_month = DATE '2026-01-01'
-        LIMIT 1
-    ) AS jan_fx ON TRUE
+fx_events AS
+(
+SELECT v.*,
+       actual_fx.rate_to_usd AS actual_rate,
+	   jan_fx.rate_to_usd AS january_rates,
+	   actual_fx.effective_month AS actual_rate_month
+FROM valid_merchants v
+       LEFT JOIN LATERAL (
+	     SELECT f.effective_month,
+		        f.rate_to_usd
+		 FROM stg_fx_rates f
+		 WHERE f.currency_code = v.currency_clean 
+		  AND f.effective_month <= DATE_TRUNC('month', v.event_date_clean)::DATE
+		 ORDER BY f.effective_month DESC
+		 LIMIT 1 
+	   ) AS actual_fx ON TRUE
+	   LEFT JOIN LATERAL (
+          SELECT f.rate_to_usd
+		  FROM stg_fx_rates f
+		  WHERE f.effective_month = DATE '2026-01-01'
+		   AND f.currency_code = v.currency_clean
+		  LIMIT 1
+	   ) AS jan_fx ON TRUE
 ),
-merchant_totals AS (
-    SELECT
-        merchant_id,
-
-        CASE
-            WHEN COUNT(*) FILTER (
-                WHERE quarter_name = 'Q1' AND actual_rate IS NULL
-            ) > 0 THEN NULL
-            ELSE COALESCE(
-                SUM(amount_clean * actual_rate)
-                    FILTER (WHERE quarter_name = 'Q1'),
-                0
-            )
-        END AS q1_actual_usd,
-
-        CASE
-            WHEN COUNT(*) FILTER (
-                WHERE quarter_name = 'Q2' AND actual_rate IS NULL
-            ) > 0 THEN NULL
-            ELSE COALESCE(
-                SUM(amount_clean * actual_rate)
-                    FILTER (WHERE quarter_name = 'Q2'),
-                0
-            )
-        END AS q2_actual_usd,
-
-        CASE
-            WHEN COUNT(*) FILTER (
-                WHERE quarter_name = 'Q1' AND january_rate IS NULL
-            ) > 0 THEN NULL
-            ELSE COALESCE(
-                SUM(amount_clean * january_rate)
-                    FILTER (WHERE quarter_name = 'Q1'),
-                0
-            )
-        END AS q1_january_fx_usd,
-
-        CASE
-            WHEN COUNT(*) FILTER (
-                WHERE quarter_name = 'Q2' AND january_rate IS NULL
-            ) > 0 THEN NULL
-            ELSE COALESCE(
-                SUM(amount_clean * january_rate)
-                    FILTER (WHERE quarter_name = 'Q2'),
-                0
-            )
-        END AS q2_january_fx_usd,
-
-        COUNT(*) FILTER (
-            WHERE quarter_name = 'Q1' AND actual_rate IS NULL
-        ) AS q1_missing_fx_rows,
-
-        COUNT(*) FILTER (
-            WHERE quarter_name = 'Q2' AND actual_rate IS NULL
-        ) AS q2_missing_fx_rows,
-
-        COUNT(*) FILTER (
-            WHERE quarter_name = 'Q1'
-              AND actual_rate_month <
-                  DATE_TRUNC('month', event_date_clean)::DATE
-        ) AS q1_fallback_fx_rows,
-
-        COUNT(*) FILTER (
-            WHERE quarter_name = 'Q2'
-              AND actual_rate_month <
-                  DATE_TRUNC('month', event_date_clean)::DATE
-        ) AS q2_fallback_fx_rows,
-
-        COUNT(*) FILTER (
-            WHERE quarter_name = 'Q1' AND january_rate IS NULL
-        ) AS q1_missing_january_rate_rows,
-
-        COUNT(*) FILTER (
-            WHERE quarter_name = 'Q2' AND january_rate IS NULL
-        ) AS q2_missing_january_rate_rows
-
-    FROM events_with_fx
-    GROUP BY merchant_id
+usd_totals AS (
+SELECT merchant_id,
+       CASE 
+        WHEN COUNT(*) FILTER (WHERE quarter = 'Q1' AND actual_rate IS NULL) > 0 THEN NULL 
+		ELSE COALESCE(SUM(amount_clean * actual_rate) FILTER (WHERE quarter = 'Q1'), 0)
+	   END AS q1_usd_total,
+	   CASE 
+	    WHEN COUNT(*) FILTER (WHERE quarter = 'Q2' AND actual_rate IS NULL) > 0 THEN NULL
+		ELSE COALESCE(SUM(amount_clean * actual_rate) FILTER (WHERE quarter = 'Q2'), 0)
+	   END AS q2_usd_total,
+	   CASE 
+	    WHEN COUNT(*) FILTER (WHERE quarter = 'Q1' AND january_rates IS NULL) > 0 THEN NULL
+		ELSE COALESCE(SUM(amount_clean * january_rates) FILTER (WHERE quarter = 'Q1'), 0)
+	   END AS q1_jan_fx_total,
+	   CASE 
+	    WHEN COUNT(*) FILTER (WHERE quarter = 'Q2' AND january_rates IS NULL) > 0 THEN NULL
+		ELSE COALESCE(SUM(amount_clean * january_rates) FILTER (WHERE quarter = 'Q2'), 0)
+	   END AS q2_jan_fx_total,
+	   COUNT(*) FILTER (WHERE quarter = 'Q1' AND actual_rate IS NULL) AS q1_missing_fx,
+	   COUNT(*) FILTER (WHERE quarter = 'Q2' AND actual_rate IS NULL) AS q2_missing_fx,
+	   COUNT(*) FILTER (WHERE quarter = 'Q1' AND january_rates IS NULL) AS q1_missing_jan,
+	   COUNT(*) FILTER (WHERE quarter = 'Q2' AND january_rates IS NULL) AS q2_missing_jan,
+	   COUNT(*) FILTER (WHERE quarter = 'Q1' AND actual_rate_month < DATE_TRUNC('month', event_date_clean)::DATE) AS q1_fallback_fx,
+	   COUNT(*) FILTER (WHERE quarter = 'Q2' AND actual_rate_month < DATE_TRUNC('month', event_date_clean)::DATE) AS q2_fallback_fx	   
+FROM fx_events
+GROUP BY merchant_id
 )
-SELECT
-    merchant_id,
-    ROUND(q1_actual_usd, 2) AS q1_actual_usd,
-    ROUND(q2_actual_usd, 2) AS q2_actual_usd,
-    ROUND(q1_january_fx_usd, 2) AS q1_at_january_rates_usd,
-    ROUND(q2_january_fx_usd, 2) AS q2_at_january_rates_usd,
-
-    ROUND(q2_actual_usd - q1_actual_usd, 2)
-        AS actual_q2_vs_q1_change_usd,
-
-    ROUND(q2_january_fx_usd - q1_january_fx_usd, 2)
-        AS business_change_at_january_rates_usd,
-
-    ROUND(
-        (q2_actual_usd - q2_january_fx_usd)
-        - (q1_actual_usd - q1_january_fx_usd),
-        2
-    ) AS fx_effect_on_q1_to_q2_change_usd,
-
-    q1_missing_fx_rows,
-    q2_missing_fx_rows,
-    q1_fallback_fx_rows,
-    q2_fallback_fx_rows,
-    q1_missing_january_rate_rows,
-    q2_missing_january_rate_rows
-FROM merchant_totals
-ORDER BY merchant_id;
+SELECT merchant_id,
+       ROUND(q1_usd_total, 2) AS q1_usd_totals,
+	   ROUND(q2_usd_total, 2) AS q2_usd_total,
+	   ROUND(q1_jan_fx_total, 2) AS q1_jan_fx_total,
+	   ROUND(q2_jan_fx_total, 2) AS q2_jan_fx_total,
+	   ROUND((q2_usd_total - q1_usd_total), 2)  AS business_change_at_normal_fx,
+	   ROUND((q2_jan_fx_total - q1_jan_fx_total), 2) AS business_change_at_jan_fx,
+	   ROUND((q2_usd_total - q1_usd_total) - (q2_jan_fx_total - q1_jan_fx_total), 2) AS actual_business_vs_dollar_change,
+	   q1_missing_fx,
+	   q2_missing_fx,
+	   q1_missing_jan,
+	   q2_missing_jan,
+	   q1_fallback_fx,
+	   q2_fallback_fx
+FROM usd_totals
