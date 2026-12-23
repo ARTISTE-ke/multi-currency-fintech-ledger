@@ -197,60 +197,60 @@ FROM usd_totals
 
 
 -- 4. Board of Directors — Merchant Retention & Revenue Growth by Cohort --
-WITH first_payment_mth AS
+--Every Merchant's 1st Successfull Payment Month--
+WITH merchant_first_month AS
 (
 SELECT merchant_id,
-       DATE_TRUNC('month', MIN(event_date_clean))::DATE AS start_mth	   
-FROM stg_ledger_events 
+       DATE_TRUNC('month', MIN(event_date_clean))::DATE AS first_payment_mth
+FROM stg_ledger_events l
 WHERE event_type = 'PAYMENT'
 AND status_clean = 'SETTLED'
-GROUP BY merchant_id
+GROUP BY 1
 ),
-active_merchants_usd AS
+--Every Individual's Monthly Activity In Dollars--
+every_merchant_active_payment AS
 (
 SELECT l.merchant_id,
-       DATE_TRUNC('month', l.event_date_clean)::DATE AS active_months,
-	   SUM(l.amount_clean * f.rate_to_usd) AS monthly_total_usd,
-	   COUNT(*) FILTER (WHERE event_type = 'PAYMENT') AS active_payment_count
+       DATE_TRUNC('month', l.event_date_clean)::DATE AS mth_activity,
+	   SUM(CASE 
+	        WHEN event_type IN ('REFUND', 'CHARGEBACK') THEN 
+			-ABS(l.amount_clean) ELSE ABS(l.amount_clean) END * f.rate_to_usd) AS amount_per_mth_usd,
+	   COUNT(*) FILTER (WHERE event_type = 'PAYMENT') AS active_payment_count,
+	   SUM(CASE 
+	     WHEN event_type = 'PAYMENT' THEN (l.amount_clean * f.rate_to_usd) ELSE 0 END) AS payment_total
 FROM stg_ledger_events l
 LEFT JOIN stg_fx_rates f
  ON l.currency_clean = f.currency_code
 AND DATE_TRUNC('month', l.event_date_clean)::DATE = f.effective_month
 WHERE event_type IN ('PAYMENT', 'REFUND', 'CHARGEBACK')
 AND status_clean = 'SETTLED'
-GROUP BY 1, 2 
-),
-indv_6mth_activity AS
-(
-SELECT p.merchant_id,
-       p.start_mth,
-	   mth_numb,
-	   ((p.start_mth + make_interval(months := mth_numb))::DATE) AS first_6_months,
-	   COALESCE(a.monthly_total_usd, 0) AS monthly_total_usd,
-	   COALESCE(a.active_payment_count, 0)::NUMERIC AS active_payment_count,
-	   FIRST_VALUE(COALESCE(a.monthly_total_usd, 0)) OVER (PARTITION BY p.merchant_id ORDER BY mth_numb) AS first_month_payment
-FROM first_payment_mth p
-CROSS JOIN generate_series(0, 5) AS mth_numb
-LEFT JOIN active_merchants_usd a
- ON p.merchant_id = a.merchant_id
-AND p.start_mth + make_interval(months := mth_numb) = a.active_months
-WHERE p.start_mth + make_interval(months := mth_numb) <= '2026-06-01'
-),
-cohort_mth_activity AS
-(
-SELECT start_mth,
-       mth_numb,
-	   COUNT(merchant_id) AS cohort_size,
-	   COUNT(merchant_id) FILTER (WHERE active_payment_count > 0) AS cohort_active,
-	   SUM(GREATEST(0, LEAST(monthly_total_usd, first_month_payment))) AS gross_monthly_revenue,
-	   SUM(monthly_total_usd) AS net_mth_total,
-	   SUM(first_month_payment) AS first_month_totals
-FROM indv_6mth_activity
 GROUP BY 1, 2
+),
+--First 6 Individuall Months--
+ merchant_6_month_activity AS
+(
+SELECT f.merchant_id,
+       f.first_payment_mth,
+	   next_mth_numb,
+	   (f.first_payment_mth + make_interval(months := next_mth_numb))::DATE AS mth_activity,
+	   COALESCE(a.amount_per_mth_usd, 0) AS amount_per_mth_usd,
+ 	   COALESCE(a.active_payment_count, 0)::numeric AS active_payment_count,
+	   FIRST_VALUE(COALESCE(a.amount_per_mth_usd, 0)) OVER (
+	    PARTITION BY f.merchant_id ORDER BY next_mth_numb) AS first_ever_payment
+FROM merchant_first_month f
+CROSS JOIN generate_series(0, 5) AS next_mth_numb
+LEFT JOIN every_merchant_active_payment a
+ ON f.merchant_id = a.merchant_id
+AND (f.first_payment_mth + make_interval(months := next_mth_numb)) = mth_activity
+WHERE (f.first_payment_mth + make_interval(months := next_mth_numb)) <= '2026-06-01'
 )
-SELECT start_mth, 
-       mth_numb,
-	   ROUND(cohort_active * 100.0 / NULLIF(cohort_size, 0), 2) AS active_payment_percnt,
-	   ROUND(gross_monthly_revenue * 100.0 / NULLIF(first_month_totals, 0), 2) AS capped_rev_percent,
-	   ROUND(net_mth_total * 100.0 / NULLIF(first_month_totals, 0), 2) AS net_dollar_percent
-FROM cohort_mth_activity
+-- Totals According To The Start Month --
+SELECT first_payment_mth,
+       next_mth_numb,
+	   ROUND(COUNT(*) FILTER (WHERE active_payment_count > 0) * 100.0 / COUNT(*), 2) AS active_payment_percent,
+	   ROUND(SUM(GREATEST(0, LEAST(amount_per_mth_usd, first_ever_payment))) * 
+	    100.0 / NULLIF(SUM(first_ever_payment), 0), 2) AS capped_percent,
+	   ROUND(SUM(amount_per_mth_usd) * 100.0 / NULLIF(SUM(first_ever_payment), 0), 2) net_dollar_retention
+FROM merchant_6_month_activity
+GROUP BY 1,2
+ORDER BY 1,2
