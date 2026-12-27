@@ -73,3 +73,52 @@ Before answering any business questions, the raw data required several real-worl
   * **Net Dollar Retention (NDR %):** True revenue retention including expansion from merchants who grew their sales above `Month 0`.
   * Merchants who had a quiet month with `$0` in sales must still appear in the table as `0%` rather than disappearing.
 * **How It Was Solved:** Found each merchant's starting cohort month, built a full 6-month calendar grid (`Month 0` to `Month 5`) using `generate_series` so zero-sale months stay visible, and calculated both capped (`LEAST()`) and uncapped retention ratios in `USD`.
+
+# Merchant Risk & Dispute Audit (SQL Analytics)
+
+A production-style SQL risk audit built on a multi-currency fintech ledger (`stg_merchants`, `stg_ledger_events`). Designed to give Risk & Compliance teams a single, Power BI-ready merchant scorecard that flags payment failure spikes, clustered dispute bursts, and account dormancy.
+
+---
+
+## Business Problem
+The Head of Risk requested an automated audit across active merchants to answer three operational questions:
+1. **Struggling Accounts:** Which merchants are experiencing high card/payment failure rates?
+2. **Sudden Bursts of Trouble:** Which merchants are seeing clustered disputes (`CHARGEBACK`) or `FAILED` payments within a short window?
+3. **Long Dry Spells:** Which accounts have paused operations or gone silent for extended periods?
+
+---
+
+## Risk Logic & Thresholds
+
+| Risk Signal | Metric Definition | Flag Threshold |
+| :--- | :--- | :--- |
+| **Struggling (`is_struggling`)** | `Failed Payments / Total Payment Attempts` | `> 40.0%` |
+| **Sudden Burst (`had_trouble_burst`)** | Rolling 7-day count of `FAILED` payments + `CHARGEBACK` events | `>= 2` events in 7 days |
+| **Dry Spell (`had_dryspell`)** | Longest gap between consecutive `SETTLED` sales **or** trailing silence from last sale to ledger end (`2026-06-28`) | `> 45` days *(calibrated from 30d baseline)* |
+
+### Final Review Tiering (`risk_review`)
+* **Flag For Review:** `>= 2` active risk flags
+* **Watchlist:** `1` active risk flag
+* **Healthy:** `0` active risk flags
+
+---
+
+## SQL Architecture & Engineering Decisions
+* **SCD Type 2 Deduplication (`merchants_cte`):** Used `DISTINCT ON (merchant_id) ... ORDER BY merchant_id, updated_at DESC` to isolate each merchant's latest business profile and prevent row fan-out during joins.
+* **True Rolling Windows (`RANGE`):** Used `RANGE BETWEEN INTERVAL '6 days' PRECEDING AND CURRENT ROW` rather than calendar-month grouping so trouble bursts crossing month-end boundaries are never missed.
+* **Mid-History + Trailing Dormancy (`LAG` + `GREATEST`):** Combined `LAG()` (gaps between consecutive settled sales) with trailing silence (`'2026-06-28'::DATE - MAX(event_date_clean)`) to catch both mid-year pauses and merchants who went dark permanently.
+* **BI-Ready Output:** Surfaced both raw metrics (`fail_rate_pct`, `max_7d_trouble_count`, `max_days_without_sales`, `total_dryspells`) and binary flags (`1`/`0`) wrapped in `COALESCE(..., 0)` for seamless Power BI modeling and dynamic What-If threshold sliders.
+
+---
+
+## Key Findings & Recommendation
+* **Threshold Calibration:** An initial 30-day dry-spell cutoff flagged 100% of merchants (`34–53` days) due to normal low-frequency billing cycles. Raising the threshold to **45 days** cleanly isolated **Hudson Street Goods (`MRC-003`)** at **53 days** of inactivity as the true dormancy outlier.
+* **Priority Watchlist Accounts:**
+  * **Austin Cloud Labs (`MRC-006`):** Highest payment failure rate (**20.00%**) alongside a **42-day** max dry spell.
+  * **Hudson Street Goods (`MRC-003`):** **16.67%** payment failure rate and the longest dry spell (**53 days**).
+
+---
+
+## Tech Stack
+* **Database:** PostgreSQL
+* **Key SQL Concepts:** CTEs, Window Functions (`LAG`, `COUNT() OVER` with `RANGE` frames), Conditional Aggregation (`FILTER`), `DISTINCT ON`, Defensive `NULL` handling (`COALESCE`, `NULLIF`)
