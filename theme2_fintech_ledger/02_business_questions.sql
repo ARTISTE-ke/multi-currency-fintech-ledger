@@ -254,3 +254,125 @@ SELECT first_payment_mth,
 FROM merchant_6_month_activity
 GROUP BY 1,2
 ORDER BY 1,2
+
+-- SOLUTION 5 --
+--Head of Risk — Suspicious Activity & Merchant Risk Audit (Slack Ping)--
+--Deduplicate Merchant Table To Latest Business--
+WITH merchants_cte AS
+(
+SELECT DISTINCT ON(merchant_id)
+       merchant_id,
+       business_name
+FROM stg_merchants 
+ORDER BY 1, updated_at DESC
+),
+--Merchants Struggling--
+struggling_merchants AS
+(
+SELECT m.merchant_id,
+       ROUND((COUNT(*) FILTER (WHERE status_clean = 'FAILED') * 100.0 / NULLIF(COUNT(*), 0)), 2) AS fail_rate_pct,
+	   COUNT(*) FILTER (WHERE status_clean = 'FAILED') AS fail_count,
+	   CASE
+	    WHEN (COUNT(*) FILTER (WHERE status_clean = 'FAILED') * 100.0 / NULLIF(COUNT(*), 0)) > 40.0
+		THEN 1 ELSE 0
+	   END AS is_struggling
+FROM merchants_cte m
+LEFT JOIN stg_ledger_events l
+ ON l.merchant_id = m.merchant_id
+WHERE l.event_type = 'PAYMENT'
+GROUP BY 1
+),
+--Sudden Bursts of Trouble (Count of Troubles Within 7days)--
+burst_trouble_cte AS
+(
+SELECT m.merchant_id,
+       l.event_date_clean,
+	   COALESCE(COUNT(l.event_type) OVER(PARTITION BY m.merchant_id ORDER BY l.event_date_clean 
+	    RANGE BETWEEN INTERVAL '6 days' PRECEDING AND CURRENT ROW), 0) AS troubles_within_7days,
+	   CASE 
+	    WHEN COUNT(l.event_type) OVER(PARTITION BY m.merchant_id ORDER BY l.event_date_clean 
+	    RANGE BETWEEN INTERVAL '6 days' PRECEDING AND CURRENT ROW) >= 2 THEN 1 ELSE 0
+	   END AS is_troubled
+FROM merchants_cte m
+LEFT JOIN stg_ledger_events l
+ ON l.merchant_id = m.merchant_id
+WHERE (l.event_type = 'PAYMENT' AND l.status_clean = 'FAILED')
+OR l.event_type = 'CHARGEBACK'
+),
+--Deduplicate Trouble_Burst--
+trouble_burst AS
+(
+SELECT merchant_id,
+	   MAX(troubles_within_7days) AS max_7d_trouble_count,
+	   MAX(is_troubled) AS is_burst_trouble
+FROM burst_trouble_cte
+GROUP BY 1
+),
+--Long Dry Spells--
+dryspell_cte AS
+(
+SELECT m.merchant_id,
+       l.event_date_clean,
+       (l.event_date_clean - LAG(l.event_date_clean) OVER (
+	    PARTITION BY m.merchant_id ORDER BY l.event_date_clean)) AS days_without_sales,
+	   CASE 
+		 WHEN (l.event_date_clean - LAG(l.event_date_clean) OVER (
+	     PARTITION BY m.merchant_id ORDER BY l.event_date_clean)) > 30 THEN 1 ELSE 0
+	   END AS has_dryspell
+FROM merchants_cte m
+LEFT JOIN stg_ledger_events l
+ ON m.merchant_id = l.merchant_id
+WHERE l.event_type = 'PAYMENT' AND l.status_clean = 'SETTLED'
+),
+--Deduplicate dryspell_cte--
+dryspell_merchant AS
+(
+SELECT merchant_id,
+	   GREATEST(COALESCE(MAX(days_without_sales), 0), 
+	   ('2026-06-28'::DATE - MAX(event_date_clean))) AS max_days_without_sales,
+	   CASE 
+	    WHEN GREATEST(COALESCE(MAX(days_without_sales), 0), 
+	    ('2026-06-28'::DATE - MAX(event_date_clean))) > 30 THEN 1 ELSE 0
+	   END AS had_dryspell,
+	   SUM(has_dryspell)::numeric + CASE WHEN ('2026-06-28'::DATE - MAX(event_date_clean)) > 30 THEN 1 ELSE 0
+	   END AS total_dryspells
+FROM dryspell_cte
+GROUP BY 1
+),
+--Flagging Final Report--
+flagging_cte AS
+(
+SELECT m.merchant_id,
+       m.business_name,
+	   s.fail_rate_pct,
+	   s.fail_count,
+	   COALESCE(s.is_struggling, 0) AS is_struggling,
+	   COALESCE(b.max_7d_trouble_count, 0) AS max_7d_trouble_count,
+	   COALESCE(b.is_burst_trouble, 0) AS had_trouble_burst,
+	   d.max_days_without_sales,
+	   d.total_dryspells,
+	   COALESCE(d.had_dryspell, 0) AS had_dryspell,
+	   (s.is_struggling + COALESCE(b.is_burst_trouble, 0) + COALESCE(d.had_dryspell, 0)) AS total_risk_flags
+FROM merchants_cte m
+LEFT JOIN struggling_merchants s USING (merchant_id)
+LEFT JOIN trouble_burst b USING (merchant_id)
+LEFT JOIN dryspell_merchant d USING (merchant_id)
+)
+SELECT merchant_id,
+       business_name,
+	   fail_rate_pct,
+	   fail_count,
+	   is_struggling,
+	   max_7d_trouble_count,
+	   had_trouble_burst,
+	   max_days_without_sales,
+	   total_dryspells,
+	   had_dryspell,
+	   total_risk_flags,
+	   CASE 
+	    WHEN total_risk_flags >= 2 THEN 'Flag For Review'
+		WHEN total_risk_flags = 1 THEN 'Watchlist'
+		ELSE 'Healthy'
+	   END AS risk_review
+FROM flagging_cte
+ORDER BY total_risk_flags, fail_rate_pct DESC, total_dryspells DESC NULLS LAST
