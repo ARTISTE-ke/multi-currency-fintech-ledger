@@ -376,3 +376,75 @@ SELECT merchant_id,
 	   END AS risk_review
 FROM flagging_cte
 ORDER BY total_risk_flags, fail_rate_pct DESC, total_dryspells DESC NULLS LAST
+
+--SOLUTION 7--
+--Deduplicate merchnats and give latest.--
+WITH merchants_cte AS
+(
+SELECT DISTINCT ON(merchant_id)
+       merchant_id,
+       business_name
+FROM stg_merchants
+ORDER BY 1, updated_at DESC
+),
+--Convert settled amounts to usd.--
+usd_amounts AS
+(
+SELECT l.event_id,
+       l.merchant_id,
+	   l.event_date_clean,
+       l.event_type,
+	   CASE 
+	    WHEN l.currency_clean = 'USD' THEN l.amount_clean
+		ELSE (l.amount_clean * f.rate_to_usd)
+	   END AS usd_amounts,
+	   l.ingested_at
+FROM stg_ledger_events l
+LEFT JOIN stg_fx_rates f
+ ON f.currency_code = l.currency_clean
+AND f.effective_month = DATE_TRUNC('month', l.event_date_clean)::date
+WHERE status_clean = 'SETTLED'
+),
+--Join current merchants to ledger table--
+running_balance AS
+(
+SELECT u.event_id,
+       m.merchant_id,
+	   u.event_date_clean,
+       u.event_type,
+	   u.usd_amounts,
+	   SUM(u.usd_amounts) OVER (PARTITION BY m.merchant_id ORDER BY u.event_date_clean, u.ingested_at
+	    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_balance,
+	   u.ingested_at
+FROM merchants_cte m
+LEFT JOIN usd_amounts u
+ ON m.merchant_id = u.merchant_id
+),
+--Flagging cte--
+flagging_cte AS
+(
+SELECT event_id,
+       merchant_id,
+	   event_date_clean,
+	   event_type,
+	   ROUND(usd_amounts, 2) usd_amounts,
+	   ROUND(running_balance, 2) running_balance,
+       CASE
+	    WHEN MIN(running_balance) OVER (
+		PARTITION BY merchant_id ORDER BY running_balance) < 0 THEN 1 ELSE 0
+	   END AS was_negative,
+	   ingested_at,
+	   RANK() OVER (PARTITION BY merchant_id ORDER BY running_balance, event_date_clean, ingested_at) AS rnk
+FROM running_balance 
+)
+--Final Query--
+SELECT event_id,
+       merchant_id,
+	   event_type,
+	   usd_amounts, 
+	   running_balance,
+	   was_negative,
+	   CASE
+	    WHEN rnk = 1 THEN running_balance ELSE 0
+	   END AS lowest_point
+FROM flagging_cte
