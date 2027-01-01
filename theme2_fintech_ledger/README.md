@@ -74,7 +74,7 @@ Before answering any business questions, the raw data required several real-worl
   * Merchants who had a quiet month with `$0` in sales must still appear in the table as `0%` rather than disappearing.
 * **How It Was Solved:** Found each merchant's starting cohort month, built a full 6-month calendar grid (`Month 0` to `Month 5`) using `generate_series` so zero-sale months stay visible, and calculated both capped (`LEAST()`) and uncapped retention ratios in `USD`.
 
-# Merchant Risk & Dispute Audit (SQL Analytics)
+### 5. Merchant Risk & Dispute Audit (SQL Analytics)
 
 A production-style SQL risk audit built on a multi-currency fintech ledger (`stg_merchants`, `stg_ledger_events`). Designed to give Risk & Compliance teams a single, Power BI-ready merchant scorecard that flags payment failure spikes, clustered dispute bursts, and account dormancy.
 
@@ -119,7 +119,7 @@ The Head of Risk requested an automated audit across active merchants to answer 
 
 ---
 
-# Merchant Running Balance & Negative Dip Check
+### 7. Merchant Running Balance & Negative Dip Check
 
 ## What Risk_Ops Asked For
 > *"Hey, can you pull a running USD balance per merchant across all settled ledger events so we can flag anyone whose balance ever dipped negative? Also show the exact event where they hit their lowest point."*
