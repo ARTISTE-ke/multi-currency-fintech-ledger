@@ -119,6 +119,24 @@ The Head of Risk requested an automated audit across active merchants to answer 
 
 ---
 
+# Merchant Running Balance & Negative Dip Check
+
+## What Risk_Ops Asked For
+> *"Hey, can you pull a running USD balance per merchant across all settled ledger events so we can flag anyone whose balance ever dipped negative? Also show the exact event where they hit their lowest point."*
+
+## How I Solved It
+1. **Removed Duplicate Merchants:** Kept only the newest active record for each merchant so transactions wouldn't get counted twice.
+2. **Converted All Money to USD:** Filtered for completed (`SETTLED`) payments, refunds, chargebacks, and payouts, then matched each one to its monthly exchange rate to convert everything into USD.
+3. **Tracked Balance Transaction by Transaction:** Calculated a live running USD balance after every single event (instead of grouping by day or month) so even a brief dip below `$0` would be caught.
+4. **Flagged Negative Balances & Found the Lowest Point:** Marked whether each merchant ever dropped below `$0` and pinpointed the exact transaction where their balance was at its lowest.
+
+## What I Found
+* **No merchant ever went negative** between January and June 2026—every account stayed above `$0.00`.
+
+## Recommendation
+* **No action needed right now:** All merchants have healthy, positive balances. Keep running this event-level check to catch any sudden drops early.
+
+
 ## Tech Stack
 * **Database:** PostgreSQL
 * **Key SQL Concepts:** CTEs, Window Functions (`LAG`, `COUNT() OVER` with `RANGE` frames), Conditional Aggregation (`FILTER`), `DISTINCT ON`, Defensive `NULL` handling (`COALESCE`, `NULLIF`)
